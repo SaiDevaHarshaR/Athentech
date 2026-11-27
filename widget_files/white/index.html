@@ -278,9 +278,10 @@
       <p id="sub">Services &middot; Timings &middot; Contact</p>
     </div>
     <button class="at-hbtn" id="hbtn" type="button" style="display:none">Corporate login</button>
+    <button class="at-hbtn" id="pbtn" type="button" style="display:none;margin-left:6px">Patient login</button>
   </header>
   <section class="at-login" id="login" aria-label="Corporate login">
-    <h3>Corporate login</h3>
+    <h3 id="loginTitle">Corporate login</h3>
     <p id="loginMsg">Enter your registered mobile number. We will send a verification code.</p>
     <div id="step1">
       <input id="phone" type="tel" inputmode="tel" placeholder="Registered mobile number" autocomplete="tel" />
@@ -308,6 +309,8 @@
   var API = (function () { var q = P.get("api"); return (q && /^https?:\/\//i.test(q)) ? q.replace(/\/$/, "") : (/^api\./i.test(location.hostname) || /^(localhost|127\.)/.test(location.hostname) ? location.origin : "https://api.athentech.in"); })();
   var $ = function (id) { return document.getElementById(id); };
   var chat = $("chat"), chipsEl = $("chips"), form = $("form"), input = $("input"), sendBtn = $("send");
+  var ptoken = null, pPeople = [], pWho = "", loginKind = "b2b", pPremium = false, pTimer = null;
+  try { ptoken = sessionStorage.getItem("wl_b2c_" + CLIENT); } catch (e) {}
   var cfg = null, busy = false, history = [], token = null, orgName = "", contactName = "", phoneNo = "";
   try { token = sessionStorage.getItem("wl_b2b_" + CLIENT); orgName = sessionStorage.getItem("wl_org_" + CLIENT) || ""; contactName = sessionStorage.getItem("wl_cn_" + CLIENT) || ""; } catch (e) {}
 
@@ -356,6 +359,11 @@
   function addNote(text) { var n = document.createElement("div"); n.className = "at-note"; n.textContent = text; chat.appendChild(n); chat.scrollTop = chat.scrollHeight; }
   function showChips() {
     chipsEl.innerHTML = "";
+    if (ptoken && !token) {
+      [{ label: "My reports", fn: pShowBills }, { label: "Switch person", fn: pShowPicker }].forEach(function (c) {
+        var b = document.createElement("button"); b.type = "button"; b.className = "at-chip"; b.textContent = c.label; b.addEventListener("click", c.fn); chipsEl.appendChild(b);
+      });
+    }
     (token ? B2B_CHIPS : B2C_CHIPS).forEach(function (c) {
       var b = document.createElement("button"); b.type = "button"; b.className = "at-chip"; b.textContent = c.label;
       b.addEventListener("click", function () { ask(c.q); }); chipsEl.appendChild(b);
@@ -397,7 +405,13 @@
     if (b.logo_url) { var im = new Image(); im.alt = name; im.onload = function () { logo.innerHTML = ""; logo.appendChild(im); }; im.src = b.logo_url; }
     $("initial").textContent = name.trim().charAt(0).toUpperCase();
     $("footer").innerHTML = "General information only. Personal reports and patient details need a verified login.";
-    if (c.modes && c.modes.b2b) $("hbtn").style.display = ""; 
+    if (c.modes && c.modes.b2b) $("hbtn").style.display = "";
+    refreshPatientBtn();
+  }
+  function refreshPatientBtn() {
+    var b = $("pbtn"), ok = cfg && cfg.features && cfg.features.b2c_login;
+    if (!ok || token) { b.style.display = "none"; return; }
+    b.style.display = ""; b.textContent = ptoken ? "Log out" : "Patient login";
   }
   function welcome() {
     var b = (cfg && cfg.brand) || {}, name = b.name || "our team";
@@ -408,11 +422,12 @@
       addMsg(b.welcome_message || ("Hello! I'm the **" + name + " Assistant**.\n\nAsk me about our tests and services, timings, locations, how to prepare for a test, or how to contact us."), "bot");
     }
     refreshHeaderBtn(); showChips();
+    if (ptoken && !token) addMsg("You are signed in as a patient. Tap **My reports** to see your reports.", "bot");
   }
   function refreshHeaderBtn() {
     var h = $("hbtn");
     if (!(cfg && cfg.modes && cfg.modes.b2b)) { h.style.display = "none"; return; }
-    h.style.display = ""; h.textContent = token ? "Log out" : "Corporate login";
+    h.style.display = ptoken ? "none" : ""; h.textContent = token ? "Log out" : "Corporate login";
   }
 
   // ---------------- B2C (public) ----------------
@@ -521,7 +536,10 @@
 
   // ---------------- login ----------------
   function loginErr(m) { $("loginErr").textContent = m || ""; }
-  function openLogin(v) { $("login").classList.toggle("open", v); loginErr(""); if (v) { $("step1").style.display = ""; $("step2").style.display = "none"; $("phone").focus(); } }
+  function openLogin(v, kind) {
+    if (v) { loginKind = kind || "b2b"; $("loginTitle").textContent = loginKind === "b2c" ? "Patient login" : "Corporate login";
+      $("loginMsg").textContent = loginKind === "b2c" ? "Enter the mobile number registered with the centre. We will send a code on WhatsApp." : "Enter your registered mobile number. We will send a verification code."; }
+    $("login").classList.toggle("open", v); loginErr(""); if (v) { $("step1").style.display = ""; $("step2").style.display = "none"; $("phone").focus(); } }
   async function post(path, body) {
     var r = await fetch(API + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     var d = {}; try { d = await r.json(); } catch (e) {}
@@ -531,7 +549,7 @@
   $("sendOtp").onclick = async function () {
     var ph = $("phone").value.trim(); if (ph.length < 8) { loginErr("Enter your registered mobile number."); return; }
     this.disabled = true; loginErr("");
-    try { var d = await post("/public/b2b/request-otp", { client: CLIENT, phone: ph }); phoneNo = ph;
+    try { var d = await post(loginKind === "b2c" ? "/public/b2c/request-otp" : "/public/b2b/request-otp", { client: CLIENT, phone: ph }); phoneNo = ph;
       $("loginMsg").textContent = d.test_code ? ("Test code: " + d.test_code) : (d.message || "If this number is registered, a verification code has been sent.");
       if (d.test_code) $("code").value = d.test_code;
       $("step1").style.display = "none"; $("step2").style.display = ""; $("code").focus();
@@ -541,7 +559,16 @@
   $("verifyOtp").onclick = async function () {
     var c = $("code").value.trim(); if (c.length < 4) { loginErr("Enter the verification code."); return; }
     this.disabled = true; loginErr("");
-    try { var d = await post("/public/b2b/verify-otp", { client: CLIENT, phone: phoneNo, code: c });
+    try {
+      if (loginKind === "b2c") {
+        var pd = await post("/public/b2c/verify-otp", { client: CLIENT, phone: phoneNo, code: c });
+        ptoken = pd.access_token; pPeople = pd.patients || [];
+        try { sessionStorage.setItem("wl_b2c_" + CLIENT, ptoken); } catch (e) {}
+        openLogin(false); $("phone").value = ""; $("code").value = ""; addNote("Signed in"); refreshPatientBtn(); refreshHeaderBtn(); showChips();
+        if (pPeople.length === 1) await pPick(pPeople[0]); else pShowPicker();
+        this.disabled = false; return;
+      }
+      var d = await post("/public/b2b/verify-otp", { client: CLIENT, phone: phoneNo, code: c });
       token = d.access_token; orgName = d.organisation_name || d.organisation || ""; contactName = d.contact_name || "";
       try { sessionStorage.setItem("wl_b2b_" + CLIENT, token); sessionStorage.setItem("wl_org_" + CLIENT, orgName); sessionStorage.setItem("wl_cn_" + CLIENT, contactName); } catch (e) {}
       openLogin(false); $("loginMsg").textContent = "Enter your registered mobile number. We will send a verification code.";
@@ -559,7 +586,140 @@
     chat.innerHTML = ""; history = []; try { chipsEl.innerHTML = ""; } catch (e) {}           // leaving the business session: the whole conversation is cleared
     refreshHeaderBtn(); welcome(); addNote(expired ? "Session expired. Please log in again." : "Signed out"); showChips();
   }
-  $("hbtn").onclick = function () { if (token) signOut(false); else openLogin(!$("login").classList.contains("open")); };
+  // ---------------- B2C patient: pick person -> bills -> free report ----------------
+  async function pcall(path, opts) {
+    opts = opts || {}; opts.headers = Object.assign({ "Content-Type": "application/json", "Authorization": "Bearer " + ptoken }, opts.headers || {});
+    var r = await fetch(API + "/public/b2c/" + path, opts);
+    if (r.status === 401) { pSignOut(true); throw new Error("Session expired. Please sign in again."); }
+    if (!r.ok) { var e = {}; try { e = await r.json(); } catch (x) {} throw new Error(e.detail || "Something went wrong."); }
+    return r;
+  }
+  function btn(label, cls, fn) { var b = document.createElement("button"); b.type = "button"; b.className = cls; b.textContent = label; b.style.margin = "6px 6px 0 0"; b.onclick = fn; return b; }
+  async function pShowPicker() {
+    try {
+      var d = await (await pcall("patients?client=" + encodeURIComponent(CLIENT))).json(); pPeople = d.patients || [];
+      var box = document.createElement("div");
+      pPeople.forEach(function (p) { box.appendChild(btn(p.name + " · " + [p.age, p.gender].filter(Boolean).join(" ") + " · " + p.visits + " visit" + (p.visits === 1 ? "" : "s"), "at-chip", function () { pPick(p); })); });
+      addMsg(pPeople.length > 1 ? "This number has **" + pPeople.length + "** patients. Whose reports would you like to see?" : "Choose the patient.", "bot", box);
+    } catch (e) { addMsg(e.message, "bot"); }
+  }
+  async function pPick(p) {
+    try { await pcall("select", { method: "POST", body: JSON.stringify({ client: CLIENT, ref: p.ref }) }); pWho = p.name; await pShowBills(); }
+    catch (e) { addMsg(e.message, "bot"); }
+  }
+  async function pShowBills() {
+    try {
+      var d = await (await pcall("bills?client=" + encodeURIComponent(CLIENT))).json();
+      pPremium = !!d.premium_available;
+      if (!d.bills.length) { addMsg("No bills found for **" + esc(pWho) + "** in the last year.", "bot"); return; }
+      var box = document.createElement("div");
+      d.bills.forEach(function (b) {
+        var row = document.createElement("div"); row.style.cssText = "margin-top:8px;padding:8px 10px;border:1px solid var(--at-line);border-radius:10px;background:#fff";
+        row.innerHTML = "<div style='font-weight:700'>Bill " + esc(b.bill_no) + "</div><div style='font-size:12px;color:var(--at-muted)'>" + esc(b.date) + " · " + b.ready + "/" + b.tests + " tests ready</div>";
+        if (b.report_ready) { row.appendChild(btn("Download report (PDF)", "at-dl", function () { pFree(b.bill_no, this); })); if (pPremium) row.appendChild(btn("Smart Report", "at-chip", function () { pPay(b.bill_no); })); }
+        if (b.report_ready && d.premium_available) row.appendChild(btn("Smart Report (premium)", "at-dl", function () { pPay(b.bill_no, this); }));
+        else { var n = document.createElement("div"); n.style.cssText = "font-size:12px;margin-top:4px"; n.textContent = "Report not ready yet"; row.appendChild(n); }
+        box.appendChild(row);
+      });
+      addMsg("Reports for **" + esc(pWho) + "**:", "bot", box);
+    } catch (e) { addMsg(e.message, "bot"); }
+  }
+  async function pPay(bill, b) {
+    var q = "?client=" + encodeURIComponent(CLIENT) + "&audience=b2c&bill_no=" + encodeURIComponent(bill);
+    var old = b.textContent; b.disabled = true; b.textContent = "Please wait\u2026";
+    try {
+      var o = await (await pcall("../smart-report/offer" + q)).json();
+      if (!o.available) { addMsg("Smart Report is not available right now.", "bot"); return; }
+      var ord = (await (await pcall("../smart-report/order", { method: "POST", body: JSON.stringify({ client: CLIENT, audience: "b2c", bill_no: bill }) })).json()).order;
+      if (ord.status === "PAID") { await pDownloadPaid(ord.order_id, bill); return; }
+      var box = document.createElement("div");
+      if (ord.qr_svg) { var im = document.createElement("img"); im.alt = "Payment QR"; im.style.cssText = "display:block;margin:8px auto;width:190px;height:190px;background:#fff;border-radius:8px"; im.src = "data:image/svg+xml;utf8," + encodeURIComponent(ord.qr_svg); box.appendChild(im); }
+      if (/^(upi:\/\/pay\?|https:\/\/rzp\.io\/)/.test(ord.upi_intent || "")) { var a = document.createElement("a"); a.href = ord.upi_intent; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Pay now (opens your UPI app / payment page)"; a.style.cssText = "display:block;text-align:center;font-weight:700;margin:6px 0"; box.appendChild(a); }
+      var st = document.createElement("div"); st.style.cssText = "font-size:12px;text-align:center;opacity:.75"; st.textContent = "Waiting for payment\u2026"; box.appendChild(st);
+      addMsg("Smart Report for bill **" + esc(bill) + "**: pay **\u20b9" + ord.amount_inr + "**" + (ord.payee_name ? " to " + esc(ord.payee_name) : "") + ". Scan the QR with any UPI app" + ", or tap the link on your phone.", "bot", box);
+      var until = Date.now() + 15 * 60 * 1000;
+      var timer = setInterval(async function () {
+        if (Date.now() > until || !ptoken) { clearInterval(timer); st.textContent = "Payment window ended. Tap Smart Report again to retry."; return; }
+        try {
+          var so = (await (await pcall("../smart-report/status/" + encodeURIComponent(ord.order_id) + q)).json()).order;
+          if (so.status === "PAID") { clearInterval(timer); st.textContent = "Payment received \u2714"; pDownloadPaid(ord.order_id, bill); }
+          else if (so.status === "FAILED" || so.status === "EXPIRED") { clearInterval(timer); st.textContent = "Payment did not complete."; }
+        } catch (e) {}
+      }, 3000);
+    } catch (e) { addMsg(e.message, "bot"); }
+    b.disabled = false; b.textContent = old;
+  }
+  async function pDownloadPaid(orderId, bill) {
+    try {
+      var r = await pcall("../smart-report/download/" + encodeURIComponent(orderId) + "?client=" + encodeURIComponent(CLIENT) + "&audience=b2c&bill_no=" + encodeURIComponent(bill));
+      var bl = await r.blob(); var a = document.createElement("a"); a.href = URL.createObjectURL(bl); a.download = "smart_report_" + bill + ".pdf"; document.body.appendChild(a); a.click(); a.remove();
+      addMsg("Your Smart Report for **" + esc(bill) + "** has been downloaded.", "bot");
+    } catch (e) { addMsg(e.message, "bot"); }
+  }
+  async function pFree(bill, b) {
+    var old = b.textContent; b.disabled = true; b.textContent = "Preparing\u2026";
+    try {
+      var r = await pcall("report/free/" + encodeURIComponent(bill) + "?client=" + encodeURIComponent(CLIENT)); var bl = await r.blob();
+      var a = document.createElement("a"); a.href = URL.createObjectURL(bl); a.download = "report_" + bill + ".pdf"; document.body.appendChild(a); a.click(); a.remove();
+      addMsg("Your report for **" + esc(bill) + "** has been downloaded.", "bot");
+      if (pPremium) pAskSmart(bill);
+    } catch (e) { addMsg(e.message, "bot"); }
+    b.disabled = false; b.textContent = old;
+  }
+  function pAskSmart(bill) {
+    var box = document.createElement("div");
+    var yes = btn("Yes, show me", "at-dl", function () { box.remove(); pPay(bill); });
+    var no = btn("No, thanks", "at-chip", function () { box.remove(); addMsg("No problem. You can download the Smart Report any time from **My reports**.", "bot"); });
+    box.appendChild(yes); box.appendChild(no);
+    addMsg("Would you like the **Smart Report** too? It explains every result in plain language, with a health score and next steps.", "bot", box);
+  }
+  async function scall(path, opts) {
+    opts = opts || {}; opts.headers = Object.assign({ "Content-Type": "application/json", "Authorization": "Bearer " + ptoken }, opts.headers || {});
+    var r = await fetch(API + "/public/smart-report/" + path, opts);
+    if (r.status === 401) { pSignOut(true); throw new Error("Session expired. Please sign in again."); }
+    if (!r.ok) { var e = {}; try { e = await r.json(); } catch (x) {} throw new Error(e.detail || "Something went wrong."); }
+    return r;
+  }
+  async function pPay(bill) {
+    var q = "?client=" + encodeURIComponent(CLIENT) + "&audience=b2c&bill_no=" + encodeURIComponent(bill);
+    if (pTimer) { clearInterval(pTimer); pTimer = null; }
+    try {
+      var o = await (await scall("offer" + q)).json();
+      if (!o.available) { addMsg("Smart Report is not available right now.", "bot"); return; }
+      var ord = (await (await scall("order", { method: "POST", body: JSON.stringify({ client: CLIENT, audience: "b2c", bill_no: bill }) })).json()).order;
+      if (ord.status === "PAID") return pDownload(ord.order_id, bill);
+      var box = document.createElement("div");
+      if (ord.qr_svg) { var im = document.createElement("img"); im.alt = "UPI QR"; im.style.cssText = "display:block;margin:8px auto;width:190px;height:190px;background:#fff;padding:6px;border-radius:8px"; im.src = "data:image/svg+xml;utf8," + encodeURIComponent(ord.qr_svg); box.appendChild(im); }
+      if (/^(upi:\/\/pay\?|https:\/\/rzp\.io\/)/.test(ord.upi_intent || "")) { var a = document.createElement("a"); a.href = ord.upi_intent; a.textContent = "Pay with UPI app (on mobile)"; a.className = "at-dl"; a.style.cssText = "display:block;text-align:center;text-decoration:none;margin-top:6px"; box.appendChild(a); }
+      var st = document.createElement("div"); st.style.cssText = "font-size:12px;text-align:center;margin-top:6px;color:var(--at-muted)"; st.textContent = "Waiting for payment\u2026"; box.appendChild(st);
+      addMsg("Pay **" + inr(ord.amount_inr) + "** to **" + esc(ord.payee_name || "") + "** and your Smart Report will download automatically. Scan with any UPI app:", "bot", box);
+      var until = Date.now() + 15 * 60 * 1000;
+      pTimer = setInterval(async function () {
+        if (Date.now() > until || !ptoken) { clearInterval(pTimer); pTimer = null; st.textContent = "Payment window ended. Download the free report again to retry."; return; }
+        try {
+          var s2 = (await (await scall("status/" + encodeURIComponent(ord.order_id) + q)).json()).order;
+          if (s2.status === "PAID") { clearInterval(pTimer); pTimer = null; st.textContent = "Payment received \u2714"; pDownload(ord.order_id, bill); }
+          else if (s2.status === "FAILED" || s2.status === "EXPIRED") { clearInterval(pTimer); pTimer = null; st.textContent = "Payment did not complete."; }
+        } catch (x) {}
+      }, 3000);
+    } catch (e) { addMsg(e.message, "bot"); }
+  }
+  async function pDownload(orderId, bill) {
+    addMsg("Preparing your Smart Report\u2026 this takes a few seconds.", "bot");
+    try {
+      var r = await scall("download/" + encodeURIComponent(orderId) + "?client=" + encodeURIComponent(CLIENT) + "&audience=b2c&bill_no=" + encodeURIComponent(bill)); var bl = await r.blob();
+      var a = document.createElement("a"); a.href = URL.createObjectURL(bl); a.download = "smart_report_" + bill + ".pdf"; document.body.appendChild(a); a.click(); a.remove();
+      addMsg("Your Smart Report has been downloaded.", "bot");
+    } catch (e) { addMsg(e.message, "bot"); }
+  }
+  function pSignOut(expired) {
+    var t = ptoken; ptoken = null; pPeople = []; pWho = "";
+    try { sessionStorage.removeItem("wl_b2c_" + CLIENT); } catch (e) {}
+    if (t && !expired) fetch(API + "/public/b2c/logout?client=" + encodeURIComponent(CLIENT), { method: "POST", headers: { "Authorization": "Bearer " + t } }).catch(function () {});
+    chat.innerHTML = ""; history = []; refreshPatientBtn(); refreshHeaderBtn(); welcome(); addNote(expired ? "Session expired. Please sign in again." : "Signed out");
+  }
+  $("pbtn").onclick = function () { if (ptoken) pSignOut(false); else openLogin(!$("login").classList.contains("open") || loginKind !== "b2c", "b2c"); };
+  $("hbtn").onclick = function () { if (token) signOut(false); else openLogin(!$("login").classList.contains("open") || loginKind !== "b2b", "b2b"); };
 
   form.addEventListener("submit", function (e) { e.preventDefault(); ask(input.value); });
   input.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(input.value); } });

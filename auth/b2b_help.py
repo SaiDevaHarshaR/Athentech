@@ -1,7 +1,8 @@
 """Portal how-to answers (fixed text, no database, no AI) + public-chat sign-in / contact answers."""
 import re
 
-_CONTACT = {"CM": "**Centromed Labs customer care**\n- Phone: **040-35162093**\n- Email: **customercare@centromedlabs.com**"}
+_CONTACT = {"CM": "**Centromed Labs customer care**\n- Phone: **040-35162093**\n- Email: **customercare@centromedlabs.com**",
+            "KCC": "**Konacc Diagnostics Pvt Ltd**\n- Address: D.No 12-12-94, Old Club Rd, Kothapeta, Guntur, Andhra Pradesh 522001\n- Phone: **+91 9912191675**, **+91 8636637160**\n- Email: **info@konacc.com**"}  # patch184
 _COMPLAINT = "You can also raise a complaint or request yourself from **Complaints & requests** in the portal."
 
 

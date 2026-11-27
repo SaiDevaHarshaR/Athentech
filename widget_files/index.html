@@ -674,6 +674,33 @@ let state = {
   waitingForCode: false,
   history: []
 };
+/* patch186: send the premium session token with every call to our API; on "session_expired" go back to the code prompt */
+(function () {
+  const _origFetch = window.fetch.bind(window);
+  window.fetch = function (url, opts) {
+    let isApi = false;
+    try { isApi = String(url).indexOf(API_URL.replace('/ask', '')) === 0; } catch (e) {}
+    if (isApi && state && state.sessionToken) {
+      opts = Object.assign({}, opts || {});
+      opts.headers = Object.assign({}, opts.headers || {}, { 'Authorization': 'Bearer ' + state.sessionToken });
+    }
+    const p = _origFetch(url, opts);
+    if (isApi) {
+      p.then(function (r) {
+        try {
+          r.clone().json().then(function (d) {
+            if (d && d.mode === 'session_expired') {
+              state.sessionToken = null; state.mode = 'normal'; state.activationCode = null;
+              state.role = null; state.waitingForCode = true;
+              try { localStorage.removeItem('sahasra_session'); } catch (e) {}
+            }
+          }).catch(function () {});
+        } catch (e) {}
+      }).catch(function () {});
+    }
+    return p;
+  };
+})();
 
 function now() {
   const d = new Date();
@@ -1487,6 +1514,7 @@ async function processMessage(text) {
     }
     state.mode = 'normal';
     document.getElementById('excelBtn').style.display = 'none';
+    state.sessionToken = null;
     state.activationCode = null;
     state.role = null;
     state.hospitalName = null;
@@ -1614,6 +1642,7 @@ async function processMessage(text) {
         state.mode = 'premium';
         document.getElementById('excelBtn').style.display = 'inline-block';
         state.activationCode = state.pendingActivationCode;
+        state.sessionToken = data.session_token || null;
         state.role = data.role;
         state.institutionType = data.institution_type || 'diagnostic';
         state.hospitalName = data.hospital_name || null;
@@ -1786,6 +1815,7 @@ function saveSession() {
   localStorage.setItem('sahasra_session', JSON.stringify({
     mode: state.mode,
     activationCode: state.activationCode,
+    sessionToken: state.sessionToken || null,
     role: state.role,
     hospitalName: state.hospitalName || null,
     history: state.history
@@ -1890,6 +1920,7 @@ function loadSession() {
     const saved = JSON.parse(raw);
     state.mode = saved.mode || 'normal';
     state.activationCode = saved.activationCode || null;
+    state.sessionToken = saved.sessionToken || null;
     state.role = saved.role || null;
     state.hospitalName = saved.hospitalName || null;
     state.history = saved.history || [];
@@ -1984,6 +2015,7 @@ function wlQuickRender() {
      ['Contact & support','Get assistance','How can I contact your laboratory?']]
      .forEach(([a,b,q])=>actions.appendChild(wlQuickAction(a,b,q)));
     help.textContent='General information only. Personal reports and patient details require an authorized access flow.';
+    if (WL.cfg && WL.cfg.features && WL.cfg.features.b2c_login) wlC2Render(actions, title, badge, help);
   } else if (WL.activeMode === 'b2b') {
     const step=WL.b2bStep||'phone', ready=step==='ready' && !!WL.b2bToken;
     title.textContent=ready?'Business self-service':'Secure business access';
@@ -2192,7 +2224,7 @@ async function wlB2BMessage(text) {
     const q = text.toLowerCase().trim();
     if (WL.locked) return;
     if (q.indexOf('athentech') >= 0 && /(mode|about|info)/.test(q)) { addMessage(wlT('notThis'), 'bot'); return; }
-    if (WL.activeMode === 'b2c') return wlAskB2C(text);
+    if (WL.activeMode === 'b2c') return (WL.c2 && (WL.c2.step === 'phone' || WL.c2.step === 'otp')) ? wlC2Message(text) : wlAskB2C(text);
     if (WL.activeMode === 'b2b') return wlB2BMessage(text);
 
     const inFlow = state.mode === 'premium' || state.waitingForCode || state.waitingForOtp ||
@@ -2206,6 +2238,120 @@ async function wlB2BMessage(text) {
     return baseProcess(text);
   };
 })();
+
+// ---------- B2C: patient login (WhatsApp OTP) -> pick family member -> own bills -> free / paid Smart Report ----------
+WL.c2 = { step: 'guest', token: null, phone: '', people: [], bills: [], who: '', premium: false };
+function wlC2Call(path, opts = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (WL.c2.token) headers.Authorization = 'Bearer ' + WL.c2.token;
+  return fetch(WL_API + '/public/' + path, Object.assign({ headers }, opts)).then(async res => {
+    if (res.status === 401 && WL.c2.token) { WL.c2 = { step: 'phone', token: null, phone: '', people: [], bills: [], who: '', premium: false }; wlQuickRender(); }
+    if (!res.ok) { let m = 'Request failed'; try { const j = await res.json(); m = typeof j.detail === 'string' ? j.detail : m; } catch (_) {} const e = new Error(m); e.status = res.status; throw e; }
+    return res;
+  });
+}
+function wlC2Reset(msg) { WL.c2 = { step: 'guest', token: null, phone: '', people: [], bills: [], who: '', premium: false }; input.placeholder = wlT('placeholder'); wlQuickRender(); if (msg) addMessage(msg, 'bot'); }
+function wlC2Render(actions, title, badge, help) {
+  const c = WL.c2;
+  if (c.step === 'guest') {
+    actions.appendChild(wlQuickAction('My reports', 'Sign in with your mobile number', '', true, () => { c.step = 'phone'; input.placeholder = 'Registered mobile number'; wlQuickRender(); addMessage('Enter the mobile number registered with us. We will send a code on WhatsApp.', 'bot'); input.focus(); }));
+  } else if (c.step === 'phone') {
+    title.textContent = 'Sign in'; badge.textContent = 'Mobile number'; help.textContent = 'Only the number registered with this centre can sign in.';
+    actions.appendChild(wlQuickAction('Cancel', '', '', false, () => wlC2Reset()));
+  } else if (c.step === 'otp') {
+    title.textContent = 'Enter code'; badge.textContent = 'Code sent'; help.textContent = 'Never share this code with anyone.';
+    actions.appendChild(wlQuickAction('Change number', '', '', false, () => { c.step = 'phone'; input.placeholder = 'Registered mobile number'; wlQuickRender(); }));
+  } else if (c.step === 'pick') {
+    title.textContent = 'Who is the report for?'; badge.textContent = '✓ Verified'; badge.classList.add('verified');
+    help.textContent = c.people.length + ' patient' + (c.people.length === 1 ? '' : 's') + ' on this number. You will see only the person you choose.';
+    c.people.forEach(p => actions.appendChild(wlQuickAction(p.name, [p.age, p.gender, p.visits + ' visit' + (p.visits === 1 ? '' : 's'), p.last_visit].filter(Boolean).join(' · '), '', false, () => wlC2Pick(p))));
+    actions.appendChild(wlQuickAction('Sign out', '', '', false, wlC2Logout));
+  } else if (c.step === 'ready') {
+    title.textContent = 'Reports: ' + c.who; badge.textContent = '✓ Verified'; badge.classList.add('verified');
+    help.textContent = 'Free report: standard PDF. Smart Report: easy-to-read summary, one-time payment.';
+    c.bills.forEach(b => {
+      const d = b.date + ' · ' + b.ready + '/' + b.tests + ' tests ready';
+      if (!b.report_ready) { actions.appendChild(wlQuickAction('Bill ' + b.bill_no, d + ' · not ready yet', '', false, () => addMessage('This report is not ready yet. Please check back later.', 'bot'))); return; }
+      actions.appendChild(wlQuickAction('Free report · ' + b.bill_no, d, '', false, () => wlC2Free(b.bill_no)));
+      if (c.premium) actions.appendChild(wlQuickAction('Smart Report · ' + b.bill_no, 'Paid · easy to read', '', true, () => wlC2Pay(b.bill_no)));
+    });
+    if (c.people.length > 1) actions.appendChild(wlQuickAction('Switch person', '', '', false, () => { c.step = 'pick'; wlQuickRender(); }));
+    actions.appendChild(wlQuickAction('Sign out', '', '', false, wlC2Logout));
+  }
+}
+async function wlC2Message(text) {
+  const c = WL.c2, q = text.trim();
+  if (c.step === 'phone') {
+    if (!/^[+\d\s().-]{8,20}$/.test(q)) { addMessage('Please enter your 10-digit mobile number.', 'bot'); return; }
+    statusEl.textContent = 'Sending code...';
+    try {
+      const r = await wlC2Call('b2c/request-otp', { method: 'POST', body: JSON.stringify({ client: WL.client, phone: q }) });
+      const d = await r.json(); c.phone = q; c.step = 'otp'; input.placeholder = '6-digit code'; wlQuickRender(); addMessage(d.message, 'bot');
+    } catch (e) { addMessage(e.message, 'bot'); }
+    finally { statusEl.textContent = 'Online'; }
+  } else if (c.step === 'otp') {
+    if (!/^\d{6}$/.test(q)) { addMessage('Enter the 6-digit code.', 'bot'); return; }
+    statusEl.textContent = 'Verifying...';
+    try {
+      const r = await wlC2Call('b2c/verify-otp', { method: 'POST', body: JSON.stringify({ client: WL.client, phone: c.phone, code: q }) });
+      const d = await r.json(); c.token = d.access_token; c.people = d.patients; c.phone = ''; input.placeholder = wlT('placeholder');
+      if (d.patients.length === 1) { await wlC2Pick(d.patients[0]); }
+      else { c.step = 'pick'; wlQuickRender(); addMessage('This number has ' + d.count + ' patients. Who would you like to see?', 'bot'); }
+    } catch (e) { addMessage(e.message, 'bot'); }
+    finally { statusEl.textContent = 'Online'; }
+  }
+}
+async function wlC2Pick(p) {
+  const c = WL.c2;
+  try {
+    await wlC2Call('b2c/select', { method: 'POST', body: JSON.stringify({ client: WL.client, ref: p.ref }) });
+    const r = await wlC2Call('b2c/bills?client=' + encodeURIComponent(WL.client)); const d = await r.json();
+    c.who = p.name; c.bills = d.bills; c.premium = !!d.premium_available; c.step = 'ready'; wlQuickRender();
+    addMessage(d.bills.length ? 'Showing reports for **' + p.name + '**.' : 'No bills found for ' + p.name + ' in the last year.', 'bot');
+  } catch (e) { addMessage(e.message, 'bot'); }
+}
+async function wlC2Logout() { try { await wlC2Call('b2c/logout?client=' + encodeURIComponent(WL.client), { method: 'POST' }); } catch (_) {} wlC2Reset('You have been signed out.'); }
+async function wlC2Save(res, name) {
+  const blob = await res.blob(); const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+async function wlC2Free(bill) {
+  statusEl.textContent = 'Preparing report...';
+  try { const r = await wlC2Call('b2c/report/free/' + encodeURIComponent(bill) + '?client=' + encodeURIComponent(WL.client)); await wlC2Save(r, 'report_' + bill + '.pdf'); addMessage('Your report has been downloaded.', 'bot'); }
+  catch (e) { addMessage(e.message, 'bot'); }
+  finally { statusEl.textContent = 'Online'; }
+}
+async function wlC2Pay(bill) {
+  const q = '?client=' + encodeURIComponent(WL.client) + '&audience=b2c&bill_no=' + encodeURIComponent(bill);
+  try {
+    const o = await (await wlC2Call('smart-report/offer' + q)).json();
+    if (!o.available) { addMessage('Smart Report is not available right now.', 'bot'); return; }
+    const ord = (await (await wlC2Call('smart-report/order', { method: 'POST', body: JSON.stringify({ client: WL.client, audience: 'b2c', bill_no: bill }) })).json()).order;
+    if (ord.status === 'PAID') return wlC2Download(ord.order_id, bill);
+    const box = document.createElement('div'); box.className = 'message bot';
+    const h = document.createElement('div'); h.textContent = 'Pay ₹' + ord.amount_inr + ' to ' + (ord.payee_name || '') + ' to get your Smart Report. Scan with any UPI app'; box.appendChild(h);
+    if (ord.qr_svg) { const im = document.createElement('img'); im.alt = 'UPI QR'; im.style.cssText = 'display:block;margin:8px auto;width:180px;height:180px;background:#fff'; im.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(ord.qr_svg); box.appendChild(im); }
+    if (/^(upi:\/\/pay\?|https:\/\/rzp\.io\/)/.test(ord.upi_intent || '')) { const a = document.createElement('a'); a.href = ord.upi_intent; a.textContent = 'Pay with UPI app (on mobile)'; a.style.cssText = 'display:block;text-align:center;font-weight:600;margin:6px 0'; box.appendChild(a); }
+    const st = document.createElement('div'); st.style.cssText = 'font-size:11px;text-align:center;color:#64748b'; st.textContent = 'Waiting for payment…'; box.appendChild(st);
+    chatEl.appendChild(box); chatEl.scrollTop = chatEl.scrollHeight;
+    const until = Date.now() + 15 * 60 * 1000;
+    const timer = setInterval(async () => {
+      if (Date.now() > until || !WL.c2.token) { clearInterval(timer); st.textContent = 'Payment window ended. Tap Smart Report again to retry.'; return; }
+      try {
+        const s = (await (await wlC2Call('smart-report/status/' + encodeURIComponent(ord.order_id) + q)).json()).order;
+        if (s.status === 'PAID') { clearInterval(timer); st.textContent = 'Payment received ✔'; wlC2Download(ord.order_id, bill); }
+        else if (s.status === 'FAILED' || s.status === 'EXPIRED') { clearInterval(timer); st.textContent = 'Payment did not complete.'; }
+      } catch (_) {}
+    }, 3000);
+  } catch (e) { addMessage(e.message, 'bot'); }
+}
+async function wlC2Download(orderId, bill) {
+  statusEl.textContent = 'Preparing Smart Report...';
+  try { const r = await wlC2Call('smart-report/download/' + encodeURIComponent(orderId) + '?client=' + encodeURIComponent(WL.client) + '&audience=b2c&bill_no=' + encodeURIComponent(bill)); await wlC2Save(r, 'smart_report_' + bill + '.pdf'); addMessage('Your Smart Report has been downloaded.', 'bot'); }
+  catch (e) { addMessage(e.message, 'bot'); }
+  finally { statusEl.textContent = 'Online'; }
+}
 
 async function wlAskB2C(text) {
   statusEl.textContent = 'Thinking...';

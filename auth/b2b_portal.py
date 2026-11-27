@@ -574,6 +574,33 @@ def _authorized_pdf(inst, org_code, bill_no):
     return pdf
 
 
+
+def _reply_lang_guard(lo, res, lang, inst):    # patch171
+    import os as _os
+    if not isinstance(res, dict) or res.get("status") not in ("success", None) or not lang:
+        return res
+    if len(lang) > 2 and lang[2] == "roman" and _os.getenv("SAHASRA_ROMAN_REPLY", "native").lower() == "roman":
+        return res
+    ans = res.get("answer")
+    if not isinstance(ans, str) or lo._in_script(ans, lang[0]):
+        return res
+    if sum(1 for ch in ans if ch.isascii() and ch.isalpha()) < 6:
+        return res
+    base = dict(res)
+    base["answer"] = res.get("answer_en") or ans
+    for _i in range(2):
+        try:
+            lo._FLAG.main_first = True
+            r2 = lo.localize(base, lang, inst)
+        finally:
+            lo._FLAG.main_first = False
+        a2 = r2.get("answer") if isinstance(r2, dict) else None
+        if isinstance(a2, str) and lo._in_script(a2, lang[0]):
+            print("[lang guard] reply fixed on retry", lang[0], flush=True)
+            return r2
+    print("[lang guard] could not translate reply to", lang[0], flush=True)
+    return res
+
 def build_router(require_admin) -> APIRouter:
     router = APIRouter()
 
@@ -728,6 +755,72 @@ def build_router(require_admin) -> APIRouter:
                 "bills": [{"bill_no": b, "bill_date": dt, "billed_amount": amt, "status": st}
                           for b, dt, amt, st in rows[:100]], "has_more": len(rows) > 100}
 
+    @router.get("/public/b2b/patient-report")      # patch173: patient Smart Report PDF (read-only, own organisation only)
+    def patient_report(request: Request, client: str = Query(..., min_length=1, max_length=50), bill_no: str = Query("", max_length=60), demo: int = 0):
+        inst, contact = _auth_session(request, client)
+        from auth import b2b_patient_report as _pr
+        if str(client).strip().upper() not in _pr.ENABLED_CLIENTS:
+            raise HTTPException(404, "The Smart Report is not enabled for this laboratory yet.")
+        from auth.b2b_gate import check_readonly
+        from auth.whitelabel import get_config
+        org = contact["organisation_code"]
+        cfg = _pr.load_config(client)
+        wl = get_config(int(inst["id"]))
+        brand = wl.get("brand_name") or inst.get("name") or "Laboratory"
+        if demo:
+            data = _pr.demo_data()
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,60}", bill_no or ""):
+                raise HTTPException(400, "Enter a valid bill number.")
+            conn = _lis(inst)
+            def Q(sql, params=()):
+                check_readonly(sql)
+                return conn.execute(sql, params).fetchall()
+            try:
+                data = _pr.fetch_report(Q, org, bill_no)
+            except HTTPException:
+                raise
+            except Exception as _e:
+                print("[b2b patient report] failed:", type(_e).__name__, str(_e)[:160], flush=True)
+                raise HTTPException(503, "The report could not be prepared right now.")
+            finally:
+                conn.close()
+            if data is None:
+                raise HTTPException(404, "No authorized report found for this bill.")
+        pdf = _pr.build_pdf(data, org, _org_name_safe(inst, org), cfg, brand)
+        fn = "smart_report_" + re.sub(r"[^a-zA-Z0-9_-]", "_", str(data["bill_no"])) + ".pdf"
+        return Response(content=pdf, media_type="application/pdf",
+                        headers={"Content-Disposition": 'attachment; filename="%s"' % fn, "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    @router.get("/public/b2b/smart-report/bills")      # patch175: find a patient's authenticated bills by UHID or bill no (read-only, own organisation only)
+    def smart_report_bills(request: Request, client: str = Query(..., min_length=1, max_length=50), q: str = Query(..., min_length=1, max_length=60)):
+        inst, contact = _auth_session(request, client)
+        from auth import b2b_patient_report as _pr
+        if str(client).strip().upper() not in _pr.ENABLED_CLIENTS:
+            raise HTTPException(404, "The Smart Report is not enabled for this laboratory yet.")
+        q = (q or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_/-]{1,60}", q):
+            raise HTTPException(400, "Enter a valid UHID or bill number.")
+        from auth.b2b_gate import check_readonly
+        conn = _lis(inst)
+        try:
+            sql = ("SELECT TOP 20 p.BILLNO, p.BILLDATE, p.Name, p.UHID FROM trnINVLABPRI p "
+                   "WHERE p.ORGANISATIONCODE = ? AND (p.UHID = ? OR p.BILLNO = ?) "
+                   "AND EXISTS (SELECT 1 FROM trnInvStatus s WHERE s.BILLNO = p.BILLNO AND s.STATUS = 'Authenticated') "
+                   "ORDER BY p.BILLDATE DESC")
+            check_readonly(sql)
+            rows = conn.execute(sql, (contact["organisation_code"], q, q)).fetchall()
+        except HTTPException:
+            raise
+        except Exception as _e:
+            print("[b2b smart-report bills] failed:", type(_e).__name__, str(_e)[:160], flush=True)
+            raise HTTPException(503, "The lookup could not be completed right now.")
+        finally:
+            conn.close()
+        if not rows:
+            raise HTTPException(404, "No released report found for that UHID or bill number.")
+        return {"bills": [{"bill_no": r[0], "date": str(r[1])[:10] if r[1] else "", "name": r[2], "uhid": r[3]} for r in rows]}
+
     @router.get("/public/b2b/download-excel")
     def download_excel(request: Request, client: str = Query(..., min_length=1, max_length=50), period: str = "this_month"):
         inst, contact = _auth_session(request, client)
@@ -764,7 +857,11 @@ def build_router(require_admin) -> APIRouter:
                      "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @router.post("/public/b2b/chat")
-    def business_chat(body: ChatRequest, request: Request):
+    def business_chat(body: ChatRequest, request: Request):      # patch176: answer check + monitoring wrapper
+        from auth import answer_guard as _ag
+        return _ag.monitored_chat(_business_chat_inner, body, request)
+
+    def _business_chat_inner(body: ChatRequest, request: Request):
         _lang = None
         _unclear = False
         try:        # understand + reply in the user's Indian language
@@ -789,12 +886,20 @@ def build_router(require_admin) -> APIRouter:
             _lang = None
         if _unclear:
             return {"status": "success", "intent": "clarify", "answer": "Sorry, I could not understand that just now. Please try again in a moment, or ask in English."}
+        try:
+            from auth import answer_guard as _ag176; _ag176.note_lang(_lang)
+        except Exception:
+            pass
         _res = _business_chat_core(body, request)
         if _lang and isinstance(_res, dict):
             try:
                 _res = _lo.localize(_res, _lang, str(body.client or "").upper())
             except Exception:
                 pass
+            try:        # patch171: the reply must be in the language of the question; retry with the best model, never silently stay English
+                _res = _reply_lang_guard(_lo, _res, _lang, str(body.client or "").upper())
+            except Exception as _e:
+                print("[lang guard] skipped:", type(_e).__name__, flush=True)
         return _res
 
     def _business_chat_core(body: ChatRequest, request: Request):
@@ -930,6 +1035,11 @@ def build_router(require_admin) -> APIRouter:
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
         })
+
+    @router.get("/admin/b2b/metrics")      # patch176
+    def b2b_metrics(hours: int = Query(24, ge=1, le=720), admin: str = Depends(require_admin)):
+        from auth import answer_guard as _ag
+        return _ag.summary(hours)
 
     @router.post("/public/b2b/logout")
     def logout(request: Request, client: str = Query(..., min_length=1, max_length=50)):

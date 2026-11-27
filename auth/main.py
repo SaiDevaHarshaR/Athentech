@@ -455,6 +455,8 @@ def release_device_lock(req: dict):
     code = req.get("activation_code", "")
     if code:
         release_device(code.upper())
+        from auth.premium_token import revoke as _revoke_tok   # patch186
+        _revoke_tok(code)
     return {"status": "success"}
 
 @app.get("/admin/licenses")
@@ -602,9 +604,11 @@ def verify_otp_endpoint(req: dict):
     if not validation.get("valid"):
         return {"status": "error", "answer": "Session expired. Please enter your activation code again."}
 
+    from auth.premium_token import issue as _issue_tok   # patch186
     return {
         "status": "success",
         "mode": "premium",
+        "session_token": _issue_tok(activation_code),
         "role": validation.get("role", "viewer"),
         "hospital_name": validation.get("hospital_name"),
         "institution_type": validation.get("institution_type", "diagnostic"),
@@ -991,6 +995,11 @@ async def ask_question(req: QueryRequest, request: Request):
                         "status": "error",
                         "answer": "This activation code is already logged in on another device. Please log out there first, or contact your admin.",
                     }
+                if req.question.strip().lower() != "validate":   # patch186: needs the session token issued after OTP
+                    from auth.premium_token import check_request as _tok_check
+                    _tok_msg = _tok_check(request, req.activation_code)
+                    if _tok_msg:
+                        return {"status": "error", "answer": _tok_msg, "mode": "session_expired"}
                 if req.question.strip().lower() in ("athentech mode", "about athentech", "about-us"):
                     audit(event="athentech_mode_entry", role=role, code=req.activation_code, question=req.question)
                     return {

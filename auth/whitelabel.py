@@ -48,6 +48,7 @@ _COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _BOOL_FIELDS = (
     "enabled", "b2c_enabled", "b2b_enabled", "admin_enabled", "smart_report_enabled",
     "idle_nudge_enabled", "preview_toast_enabled",
+    "smart_report_b2b", "smart_report_b2c", "b2c_login_enabled",
 )
 _TEXT_LIMITS = {
     "brand_name": 100,
@@ -64,6 +65,8 @@ _TEXT_LIMITS = {
 _DEFAULTS = {
     "enabled": 1, "default_mode": "b2c",
     "b2c_enabled": 1, "b2b_enabled": 0, "admin_enabled": 1, "smart_report_enabled": 0,
+    # paid Smart Report PDF: which customer-facing portals sell it, and the patient login switch (merchant details live in auth/merchant.py)
+    "smart_report_b2b": 0, "smart_report_b2c": 0, "b2c_login_enabled": 0,
     "brand_name": "", "brand_logo_url": "", "primary_color": "", "welcome_message": "",
     "b2c_knowledge": "", "b2b_notice": "", "site_url": "", "languages": "en",
     # appearance (parity with normal chatbot settings)
@@ -143,6 +146,9 @@ _EXTRA_COLS = [
     ("idle_nudge_enabled", "INT NULL"),
     ("idle_nudge_minutes", "INT NULL"),
     ("idle_nudge_message", "NVARCHAR(500) NULL"),
+    ("smart_report_b2b", "INT NULL"),
+    ("smart_report_b2c", "INT NULL"),
+    ("b2c_login_enabled", "INT NULL"),
 ]
 
 def _ensure_table(cur, conn):
@@ -300,6 +306,10 @@ def _validate(payload: dict, current: dict) -> dict:
 
 def save_config(institution_id: int, payload: dict, admin: str) -> dict:
     cfg = _validate(payload, get_config(institution_id))
+    if cfg["enabled"] and (cfg["smart_report_b2b"] or cfg["smart_report_b2c"]):
+        # a paid Smart Report needs the client's own merchant details first (price, payee, UPI id, provider keys)
+        from auth.merchant import require_complete
+        require_complete(institution_id)
     row = {k: (int(v) if k in _BOOL_FIELDS else v) for k, v in cfg.items() if k in _DEFAULTS}
     row["languages"] = ",".join(cfg["languages"])
     row["updated_at"] = datetime.utcnow().isoformat(timespec="seconds")
@@ -621,6 +631,7 @@ def build_b2c_messages(brand: str, knowledge: str, lang: str, question: str, his
         "Never invent prices, timings, phone numbers or addresses.\n"
         "You cannot see any patient records or reports in this chat. Never ask for or accept personal medical details. "
         "Do not diagnose or recommend treatment; for an emergency tell the person to call their local emergency number.\n"
+        "You have NO tools. Never call any function, browser or search; answer in plain text only.\n"
         f"Reply in {language}. Keep answers short (under 120 words).\n\n"
         f"INFORMATION ABOUT {brand.upper()}:\n{knowledge.strip() or '(none provided)'}"
     )
@@ -655,6 +666,9 @@ class WhiteLabelConfigRequest(BaseModel):
     b2b_enabled: Optional[bool] = None
     admin_enabled: Optional[bool] = None
     smart_report_enabled: Optional[bool] = None
+    smart_report_b2b: Optional[bool] = None
+    smart_report_b2c: Optional[bool] = None
+    b2c_login_enabled: Optional[bool] = None
     brand_name: Optional[str] = None
     brand_logo_url: Optional[str] = None
     primary_color: Optional[str] = None
@@ -746,7 +760,8 @@ def build_router(require_admin, log_admin_action) -> APIRouter:
                       "primary_color": cfg["primary_color"], "welcome_message": cfg["welcome_message"]},
             "modes": {m: cfg[f"{m}_enabled"] for m in MODES},
             "default_mode": cfg["default_mode"], "languages": cfg["languages"],
-            "features": {"smart_report": cfg["smart_report_enabled"]},
+            "features": {"smart_report": cfg["smart_report_enabled"], "smart_report_b2b": cfg["smart_report_b2b"],
+                         "smart_report_b2c": cfg["smart_report_b2c"], "b2c_login": cfg["b2c_login_enabled"]},
             "b2b_notice": cfg["b2b_notice"], "site_url": cfg["site_url"],
         }
 
@@ -810,7 +825,11 @@ def build_router(require_admin, log_admin_action) -> APIRouter:
             knowledge = cfg["b2c_knowledge"] or ""
             try:        # the client's own public website (read with BeautifulSoup, cached 12h)
                 from auth.site_info import context_for as _site_ctx
-                _sc = _site_ctx(cfg.get("site_url") or "", question)
+                import re as _re185   # patch185: "WEBSITE: https://..." line in the knowledge box = page to read (site_url is the embed origin)
+                _m185 = _re185.search(r"(?im)^[ \t]*(?:WEBSITE|SCRAPE)[ \t]*:[ \t]*(https?://\S+)[ \t]*$", knowledge)
+                _src185 = _m185.group(1) if _m185 else (cfg.get("site_url") or "")
+                knowledge = _re185.sub(r"(?im)^[ \t]*(?:WEBSITE|SCRAPE)[ \t]*:.*$", "", knowledge).strip()
+                _sc = _site_ctx(_src185, question)
                 if _sc:
                     knowledge = (knowledge + "\n\nFROM THE WEBSITE:\n" + _sc).strip()
             except Exception:
@@ -822,6 +841,20 @@ def build_router(require_admin, log_admin_action) -> APIRouter:
                 question, req.chat_history)]
             resp = _invoke_with_retry(llm, msgs, retries=0, current_provider=name)
             text = (resp.content if hasattr(resp, "content") else str(resp or "")).strip() if resp else ""
+            if not text:   # patch184: the model tried a tool call / returned nothing -> try the next provider
+                for _n2, _l2 in list(chain)[1:3]:
+                    try:
+                        try:
+                            _l2 = _l2.bind(max_tokens=450)
+                        except Exception:
+                            pass
+                        _r2 = _invoke_with_retry(_l2, msgs, retries=0, current_provider=_n2)
+                        text = (_r2.content if hasattr(_r2, "content") else str(_r2 or "")).strip() if _r2 else ""
+                    except Exception as _e2:
+                        print("[whitelabel] b2c fallback failed:", type(_e2).__name__, flush=True)
+                        text = ""
+                    if text:
+                        break
             if not text:
                 return {"status": "error", "answer": "Sorry, I could not answer that right now. Please try again."}
             return {"status": "success", "answer": text}
@@ -845,4 +878,4 @@ def build_router(require_admin, log_admin_action) -> APIRouter:
 
 # --- hook for main.py (put at the very bottom, above any `if __name__` block) -------------
 #   from auth.whitelabel import build_router as build_whitelabel_router
-#   app.include_router(build_whitelabel_router(require_admin, _log_admin_action))
+#   app.include_router(build_whitelabel_router(require_admin, _log_admin_action))

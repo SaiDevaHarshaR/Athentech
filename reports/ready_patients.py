@@ -71,12 +71,9 @@ def _bill_data(billno, db_name, db_server, db_user, db_password):
         conn.close()
 
 
-def build_any(identifier, db_name, role, hospital_name, llm, db_server=None, db_user=None, db_password=None):
+def _build_bill(billno, db_name, role, hospital_name, llm, db_server, db_user, db_password):
     from reports import patient_report_generator as g
-    ident = (identifier or "").strip()
-    if not ident.upper().startswith("BILL:"):
-        return g.build_patient_report_data(identifier, db_name, role, hospital_name, llm, db_server, db_user, db_password)
-    info, raw = _bill_data(ident[5:].strip(), db_name, db_server, db_user, db_password)
+    info, raw = _bill_data(billno, db_name, db_server, db_user, db_password)
     structured = g.generate_structured_report(info, raw, hospital_name, llm)
     structured.setdefault("patient_name", info.get("name"))
     structured.setdefault("patient_age", info.get("age"))
@@ -84,3 +81,21 @@ def build_any(identifier, db_name, role, hospital_name, llm, db_server=None, db_
     structured["hospital_name"] = hospital_name
     structured["_has_lab_data"] = bool(raw.get("trnparamresult"))
     return structured
+
+
+def build_any(identifier, db_name, role, hospital_name, llm, db_server=None, db_user=None, db_password=None):
+    from reports import patient_report_generator as g
+    ident = (identifier or "").strip()
+    if ident.upper().startswith("BILL:"):
+        return _build_bill(ident[5:].strip(), db_name, role, hospital_name, llm, db_server, db_user, db_password)
+    try:
+        return g.build_patient_report_data(identifier, db_name, role, hospital_name, llm, db_server, db_user, db_password)
+    except g.PatientNotFound:
+        # Centres with blank UHIDs (e.g. Konacc, Centromed) list BILL NUMBERS; a typed "UHID: KDD2634257" is really a bill number.
+        # Same hospital database and same authenticated-results rule, so nothing wider is exposed.
+        if _BILL_OK.match(ident):
+            try:
+                return _build_bill(ident, db_name, role, hospital_name, llm, db_server, db_user, db_password)
+            except g.PatientNotFound:
+                pass
+        raise
